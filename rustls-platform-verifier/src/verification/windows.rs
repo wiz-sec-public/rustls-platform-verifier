@@ -43,15 +43,16 @@ use windows_sys::Win32::{
         CertFreeCertificateChain, CertFreeCertificateChainEngine, CertFreeCertificateContext,
         CertGetCertificateChain, CertOpenStore, CertSetCertificateContextProperty,
         CertVerifyCertificateChainPolicy, HTTPSPolicyCallbackData, AUTHTYPE_SERVER,
-        CERT_CHAIN_CACHE_END_CERT, CERT_CHAIN_CONTEXT,
+        CERT_CHAIN_CACHE_END_CERT, CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_CONTEXT,
+        CERT_CHAIN_DISABLE_AIA, CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE,
         CERT_CHAIN_POLICY_IGNORE_ALL_REV_UNKNOWN_FLAGS, CERT_CHAIN_POLICY_PARA,
         CERT_CHAIN_POLICY_SSL, CERT_CHAIN_POLICY_STATUS,
-        CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT, CERT_CHAIN_REVOCATION_CHECK_END_CERT,
-        CERT_CONTEXT, CERT_OCSP_RESPONSE_PROP_ID, CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG,
-        CERT_STORE_ADD_ALWAYS, CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG, CERT_STORE_PROV_MEMORY,
-        CERT_STRONG_SIGN_PARA, CERT_TRUST_IS_PARTIAL_CHAIN, CERT_TRUST_IS_UNTRUSTED_ROOT,
-        CERT_USAGE_MATCH, CRYPT_INTEGER_BLOB, CTL_USAGE, HCERTSTORE, USAGE_MATCH_TYPE_AND,
-        X509_ASN_ENCODING,
+        CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT, CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY,
+        CERT_CHAIN_REVOCATION_CHECK_END_CERT, CERT_CONTEXT, CERT_OCSP_RESPONSE_PROP_ID,
+        CERT_SET_PROPERTY_IGNORE_PERSIST_ERROR_FLAG, CERT_STORE_ADD_ALWAYS,
+        CERT_STORE_DEFER_CLOSE_UNTIL_LAST_FREE_FLAG, CERT_STORE_PROV_MEMORY, CERT_STRONG_SIGN_PARA,
+        CERT_TRUST_IS_PARTIAL_CHAIN, CERT_TRUST_IS_UNTRUSTED_ROOT, CERT_USAGE_MATCH,
+        CRYPT_INTEGER_BLOB, CTL_USAGE, HCERTSTORE, USAGE_MATCH_TYPE_AND, X509_ASN_ENCODING,
     },
 };
 
@@ -237,6 +238,12 @@ impl Drop for Certificate {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+enum NetworkAccess {
+    Online,
+    Offline,
+}
+
 #[derive(Debug)]
 struct CertEngine {
     inner: NonNull<c_void>, // HCERTENGINECONTEXT
@@ -245,6 +252,7 @@ struct CertEngine {
 impl CertEngine {
     fn new_with_extra_roots(
         roots: impl IntoIterator<Item = pki_types::CertificateDer<'static>>,
+        network_access: NetworkAccess,
     ) -> Result<Self, TlsError> {
         let mut exclusive_store = CertificateStore::new()?;
         for root in roots {
@@ -252,6 +260,9 @@ impl CertEngine {
         }
 
         let mut config = CERT_CHAIN_ENGINE_CONFIG::zeroed_with_size();
+        if matches!(network_access, NetworkAccess::Offline) {
+            config.dwFlags = CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL | CERT_CHAIN_DISABLE_AIA;
+        }
         config.hExclusiveRoot = exclusive_store.inner.as_ptr();
 
         let mut engine = EnginePtr::NULL;
@@ -273,9 +284,7 @@ impl CertEngine {
 
     #[cfg(any(test, feature = "ffi-testing", feature = "dbg"))]
     fn new_with_fake_root(root: &[u8]) -> Result<Self, TlsError> {
-        use windows_sys::Win32::Security::Cryptography::{
-            CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL, CERT_CHAIN_ENABLE_CACHE_AUTO_UPDATE,
-        };
+        use windows_sys::Win32::Security::Cryptography::CERT_CHAIN_ENABLE_CACHE_AUTO_UPDATE;
 
         let mut root_store = CertificateStore::new()?;
         root_store.add_cert(root)?;
@@ -420,6 +429,7 @@ impl CertificateStore {
         certificate: &Certificate,
         now: pki_types::UnixTime,
         engine: Option<&CertEngine>,
+        network_access: NetworkAccess,
     ) -> Result<CertChain, TlsError> {
         let mut cert_chain = ptr::null_mut();
 
@@ -456,17 +466,35 @@ impl CertificateStore {
             }
         };
 
-        // `CERT_CHAIN_REVOCATION_CHECK_END_CERT` only checks revocation for end cert. See the crate's revocation documentation
-        // for more details.
-        // `CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT` accumulates network retrievals timeouts
-        // to limit network time and improve performance.
-        // `CERT_CHAIN_CACHE_END_CERT` speeds up the common case of multiple connections to same server.
-        const FLAGS: u32 = CERT_CHAIN_REVOCATION_CHECK_END_CERT
-            | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
-            | CERT_CHAIN_CACHE_END_CERT;
+        let flags = match network_access {
+            NetworkAccess::Online => {
+                // Lowering URL retrieval timeout from default 15s to 10s to account for higher internet speeds
+                parameters.dwUrlRetrievalTimeout = 10 * 1000; // milliseconds
 
-        // Lowering URL retrieval timeout from default 15s to 10s to account for higher internet speeds
-        parameters.dwUrlRetrievalTimeout = 10 * 1000; // milliseconds
+                // `CERT_CHAIN_REVOCATION_CHECK_END_CERT` only checks revocation for end cert. See the crate's revocation documentation
+                // for more details.
+                // `CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT` accumulates network retrievals timeouts
+                // to limit network time and improve performance.
+                // `CERT_CHAIN_CACHE_END_CERT` speeds up the common case of multiple connections to same server.
+                CERT_CHAIN_REVOCATION_CHECK_END_CERT
+                    | CERT_CHAIN_REVOCATION_ACCUMULATIVE_TIMEOUT
+                    | CERT_CHAIN_CACHE_END_CERT
+            }
+            NetworkAccess::Offline => {
+                // `CERT_CHAIN_REVOCATION_CHECK_END_CERT` checks revocation for the end cert only,
+                // including stapled OCSP responses and local stores.
+                // `CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY` prevents live OCSP/CRL network fetches.
+                // `CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL`, `CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE`,
+                // and `CERT_CHAIN_DISABLE_AIA` prevent live CTL, third-party root, and AIA fetches.
+                // `CERT_CHAIN_CACHE_END_CERT` speeds up the common case of multiple connections to same server.
+                CERT_CHAIN_REVOCATION_CHECK_END_CERT
+                    | CERT_CHAIN_REVOCATION_CHECK_CACHE_ONLY
+                    | CERT_CHAIN_CACHE_ONLY_URL_RETRIEVAL
+                    | CERT_CHAIN_DISABLE_AUTH_ROOT_AUTO_UPDATE
+                    | CERT_CHAIN_DISABLE_AIA
+                    | CERT_CHAIN_CACHE_END_CERT
+            }
+        };
 
         // SAFETY: `cert` points to a valid certificate context, parameters is valid for reads, `cert_chain` is valid
         // for writes, and the certificate store is valid and initialized.
@@ -486,7 +514,7 @@ impl CertificateStore {
                 &time,
                 self.inner.as_ptr(),
                 parameters,
-                FLAGS,
+                flags,
                 ptr::null_mut(),
                 &mut cert_chain,
             )
@@ -548,6 +576,7 @@ pub struct Verifier {
     /// Extra trust anchors to add to the verifier above and beyond those provided by
     /// the system-provided trust stores.
     extra_roots: Option<CertEngine>,
+    network_access: NetworkAccess,
 }
 
 impl Verifier {
@@ -560,6 +589,21 @@ impl Verifier {
             test_only_root_ca_override: None,
             crypto_provider,
             extra_roots: None,
+            network_access: NetworkAccess::Online,
+        })
+    }
+
+    /// Creates a new instance of a TLS certificate verifier that utilizes the
+    /// Windows certificate facilities without making outbound network requests
+    /// for revocation, AIA, CTL, or third-party root updates.
+    #[cfg_attr(docsrs, doc(cfg(all())))]
+    pub fn new_offline(crypto_provider: Arc<CryptoProvider>) -> Result<Self, TlsError> {
+        Ok(Self {
+            #[cfg(any(test, feature = "ffi-testing", feature = "dbg"))]
+            test_only_root_ca_override: None,
+            crypto_provider,
+            extra_roots: None,
+            network_access: NetworkAccess::Offline,
         })
     }
 
@@ -570,12 +614,32 @@ impl Verifier {
         roots: impl IntoIterator<Item = pki_types::CertificateDer<'static>>,
         crypto_provider: Arc<CryptoProvider>,
     ) -> Result<Self, TlsError> {
-        let cert_engine = CertEngine::new_with_extra_roots(roots)?;
+        let cert_engine = CertEngine::new_with_extra_roots(roots, NetworkAccess::Online)?;
         Ok(Self {
             #[cfg(any(test, feature = "ffi-testing", feature = "dbg"))]
             test_only_root_ca_override: None,
             crypto_provider,
             extra_roots: Some(cert_engine),
+            network_access: NetworkAccess::Online,
+        })
+    }
+
+    /// Creates a new instance of a TLS certificate verifier that utilizes the
+    /// Windows certificate facilities, augmented by the provided extra root certificates,
+    /// without making outbound network requests for revocation, AIA, CTL, or third-party
+    /// root updates.
+    #[cfg_attr(docsrs, doc(cfg(not(target_os = "android"))))]
+    pub fn new_offline_with_extra_roots(
+        roots: impl IntoIterator<Item = pki_types::CertificateDer<'static>>,
+        crypto_provider: Arc<CryptoProvider>,
+    ) -> Result<Self, TlsError> {
+        let cert_engine = CertEngine::new_with_extra_roots(roots, NetworkAccess::Offline)?;
+        Ok(Self {
+            #[cfg(any(test, feature = "ffi-testing", feature = "dbg"))]
+            test_only_root_ca_override: None,
+            crypto_provider,
+            extra_roots: Some(cert_engine),
+            network_access: NetworkAccess::Offline,
         })
     }
 
@@ -589,6 +653,7 @@ impl Verifier {
             test_only_root_ca_override: Some(root),
             crypto_provider,
             extra_roots: None,
+            network_access: NetworkAccess::Online,
         }
     }
 
@@ -645,7 +710,12 @@ impl Verifier {
             .chain(Some(0))
             .collect();
 
-        let mut cert_chain = store.new_chain_in(&primary_cert, now, store.engine.as_ref())?;
+        let mut cert_chain = store.new_chain_in(
+            &primary_cert,
+            now,
+            store.engine.as_ref(),
+            self.network_access,
+        )?;
 
         // We only use `TrustStatus` here because it hasn't had verification performed on it.
         // SAFETY: The pointer is guaranteed to be non-null.
@@ -665,7 +735,12 @@ impl Verifier {
                 store.add_cert(cert)?;
             }
 
-            cert_chain = store.new_chain_in(&primary_cert, now, self.extra_roots.as_ref())?;
+            cert_chain = store.new_chain_in(
+                &primary_cert,
+                now,
+                self.extra_roots.as_ref(),
+                self.network_access,
+            )?;
         }
 
         let status = cert_chain.verify_chain_policy(server)?;
